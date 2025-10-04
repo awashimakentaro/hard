@@ -1,14 +1,5 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-USB カメラ + GPIO ボタン撮影 完全版
-- スレッドで常時キャプチャし、常に「最新フレーム」を保持
-- 押下後「次に到着した新フレーム」を待って保存（古いコマの保存防止）
-- 連打吸収（最小間隔）
-- 画像保存時は np.copy() で独立化
-- MJPG/解像度/FPS指定、バッファ縮小
-- libjpeg の Corrupt JPEG warnings を cap.read()/grab() 周りだけ一時ミュート
-"""
 
 import os, sys, time, threading
 from contextlib import contextmanager
@@ -20,24 +11,32 @@ import numpy as np
 from gpiozero import Button
 from signal import pause
 
-# ========= ユーザー設定 =========
-GPIO_PIN       = 17                        # 使うGPIO（BCM番号）
-SAVE_DIR       = Path.home() / "ken/image"
-WIDTH, HEIGHT  = 1280, 720                # 解像度（遅延が気になるなら下げる）
-FPS            = 30                       # FPS
-MIN_INTERVAL   = 0.35                     # 連打時の最小間隔（秒）
-USE_MJPG       = True                     # MJPG を使う（軽量・低遅延）/ Falseならデフォルト
-CAM_INDEX      = 0                        # /dev/video0
-# =================================
+# ========= 設定 =========
+GPIO_PIN       = 17
+SAVE_DIR       = Path.home() / "ken/image"   # ★ 顔の切り出し画像をここに直保存
+WIDTH, HEIGHT  = 1280, 720
+FPS            = 30
+MIN_INTERVAL   = 0.35
+USE_MJPG       = True
+CAM_INDEX      = 0
+DEVICE_NAME    = "raspi-usbcam-01"
+
+# 近めトリミング（必要に応じて微調整）
+PAD_RATIO      = 0.18
+TOP_BONUS      = 0.08
+MAKE_SQUARE    = True
+CLAMP_TO_IMAGE = True
+
+# Firebase
+FIREBASE_KEY   = "/home/pi/serviceAccountKey.json"
+FIREBASE_BUCKET= "your-project-id.appspot.com"   # ←変更
+FIRESTORE_COLL = "captures"
+# ========================
 
 SAVE_DIR.mkdir(parents=True, exist_ok=True)
 
-# ---- libjpeg 警告を一時的に黙らせるユーティリティ ----
 @contextmanager
 def suppress_stderr():
-    """
-    Cライブラリ（libjpegなど）が直接書く stderr も含め、一時的に /dev/null へ捨てる
-    """
     fd_stderr = sys.stderr.fileno()
     saved = os.dup(fd_stderr)
     try:
@@ -48,43 +47,63 @@ def suppress_stderr():
         os.dup2(saved, fd_stderr)
         os.close(saved)
 
-# ---- カメラ初期化 ----
-cap = cv2.VideoCapture(CAM_INDEX, cv2.CAP_V4L2)  # V4L2 指定が安定しやすい
-if not cap.isOpened():
-    raise RuntimeError("USBカメラをオープンできませんでした。/dev/video0 を確認してください。")
+def _haarcascade_path():
+    candidates = [
+        "/usr/share/opencv4/haarcascades/haarcascade_frontalface_default.xml",
+        "/usr/share/opencv/haarcascades/haarcascade_frontalface_default.xml",
+        str(Path(cv2.__file__).parent / "data" / "haarcascade_frontalface_default.xml"),
+    ]
+    for p in candidates:
+        if os.path.exists(p):
+            return p
+    raise FileNotFoundError("haarcascade_frontalface_default.xml が見つかりません。")
 
-# 低遅延寄りの設定
+CASCADE_PATH = _haarcascade_path()
+face_cascade = cv2.CascadeClassifier(CASCADE_PATH)
+
+# Firebase init（失敗しても撮影は継続）
+firebase_ok = False
+try:
+    import firebase_admin
+    from firebase_admin import credentials, storage, firestore
+    if not firebase_admin._apps:
+        cred = credentials.Certificate(FIREBASE_KEY)
+        firebase_admin.initialize_app(cred, {"storageBucket": FIREBASE_BUCKET})
+    db = firestore.client()
+    bucket = storage.bucket()
+    firebase_ok = True
+except Exception as e:
+    print(f"[WARN] Firebase init failed: {e}. Firebase機能なしで続行。")
+
+# Camera
+cap = cv2.VideoCapture(CAM_INDEX, cv2.CAP_V4L2)
+if not cap.isOpened():
+    raise RuntimeError("USBカメラを開けません。/dev/video0 を確認。")
+
 cap.set(cv2.CAP_PROP_FRAME_WIDTH,  WIDTH)
 cap.set(cv2.CAP_PROP_FRAME_HEIGHT, HEIGHT)
 cap.set(cv2.CAP_PROP_FPS, FPS)
-
 if USE_MJPG:
     fourcc = cv2.VideoWriter_fourcc(*'MJPG')
     cap.set(cv2.CAP_PROP_FOURCC, fourcc)
-
-# キューを短く（効かない環境もある）
 cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
-# ---- 共有データ ----
-latest_frame = None     # 最新フレーム（BGR）
-latest_id    = 0        # フレームID（更新毎に+1）
+# Shared frame
+latest_frame = None
+latest_id    = 0
 lock         = threading.Lock()
 running      = True
 
 def capture_loop():
-    """常時フレームを読み、最新だけ保持。libjpeg 警告はこの間だけ黙らせる。"""
     global latest_frame, latest_id
-    # ウォームアップ：古いフレームを捨てる（ここも静かに）
     for _ in range(10):
         with suppress_stderr():
             cap.read()
-
     while running:
         with suppress_stderr():
             ret, frame = cap.read()
         if not ret:
-            time.sleep(0.005)
-            continue
+            time.sleep(0.005); continue
         with lock:
             latest_frame = frame
             latest_id += 1
@@ -92,64 +111,145 @@ def capture_loop():
 t = threading.Thread(target=capture_loop, daemon=True)
 t.start()
 
-# ---- GPIO ボタン ----
-btn = Button(GPIO_PIN, pull_up=True, bounce_time=0.15)
-_last_saved_at = 0.0
+# Face detect / expand
+def detect_faces_bgr(img_bgr):
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    faces = face_cascade.detectMultiScale(
+        gray, scaleFactor=1.1, minNeighbors=5, minSize=(60,60),
+        flags=cv2.CASCADE_SCALE_IMAGE
+    )
+    return faces
+
+def expand_box(x, y, w, h, img_w, img_h,
+               pad_ratio=PAD_RATIO, top_bonus=TOP_BONUS,
+               make_square=MAKE_SQUARE, clamp=CLAMP_TO_IMAGE):
+    base = max(w, h)
+    pad  = int(round(base * pad_ratio))
+
+    if not make_square:
+        x1 = x - pad
+        y1 = y - pad - int(round(base * top_bonus))
+        x2 = x + w + pad
+        y2 = y + h + pad
+        if clamp:
+            x1 = max(0, x1); y1 = max(0, y1)
+            x2 = min(img_w, x2); y2 = min(img_h, y2)
+        return x1, y1, x2, y2
+
+    side = int(round(max(w, h) + 2*pad))
+    cx = x + w // 2
+    cy = y + h // 2
+    shift_up = int(round(base * top_bonus))
+    x1 = cx - side // 2
+    y1 = cy - side // 2 - shift_up
+    x2 = x1 + side
+    y2 = y1 + side
+
+    if clamp:
+        if x1 < 0: x2 -= x1; x1 = 0
+        if y1 < 0: y2 -= y1; y1 = 0
+        if x2 > img_w: x1 -= (x2 - img_w); x2 = img_w
+        if y2 > img_h: y1 -= (y2 - img_h); y2 = img_h
+        x1 = max(0, x1); y1 = max(0, y1)
+        x2 = min(img_w, x2); y2 = min(img_h, y2)
+    return x1, y1, x2, y2
+
+# Save faces (no original) & Firebase
+def save_faces_and_upload(ts_str, img_bgr, faces):
+    if len(faces) == 0:
+        print("[INFO] 顔が検出されなかったため保存しません。")
+        # Firestoreに「顔なし」を記録したい場合はここで書く
+        return
+
+    H, W = img_bgr.shape[:2]
+    face_infos = []
+    uploaded_faces = []
+
+    for i, (x, y, w, h) in enumerate(faces):
+        x1, y1, x2, y2 = expand_box(x, y, w, h, W, H)
+        crop = img_bgr[y1:y2, x1:x2].copy()
+        face_path = SAVE_DIR / f"face_{ts_str}_{i:02d}.jpg"
+        cv2.imwrite(str(face_path), crop)
+        face_infos.append({
+            "index": i,
+            "bbox_raw": {"x": int(x), "y": int(y), "w": int(w), "h": int(h)},
+            "bbox_expanded": {"x1": int(x1), "y1": int(y1), "x2": int(x2), "y2": int(y2)},
+            "local_path": str(face_path),
+        })
+        print(f"[OK] Saved face -> {face_path}")
+
+    if firebase_ok:
+        try:
+            for info in face_infos:
+                p = Path(info["local_path"])
+                blob = bucket.blob(f"captures/{DEVICE_NAME}/faces/{p.name}")
+                blob.upload_from_filename(str(p))
+                blob.make_public()
+                uploaded_faces.append({
+                    "index": info["index"],
+                    "url": blob.public_url,
+                    "path": blob.name,
+                })
+
+            doc = {
+                "timestamp": datetime.utcnow(),
+                "device": DEVICE_NAME,
+                "faces": uploaded_faces,  # ★ 顔のみ
+                "recognized": [],
+                "crop_params": {
+                    "pad_ratio": PAD_RATIO,
+                    "top_bonus": TOP_BONUS,
+                    "square": MAKE_SQUARE,
+                }
+            }
+            db.collection(FIRESTORE_COLL).add(doc)
+            print("[OK] Uploaded faces to Firebase & wrote Firestore")
+        except Exception as e:
+            print(f"[WARN] Firebase upload/write failed: {e}")
 
 def wait_next_frame(prev_id, timeout=0.6):
-    """
-    prev_id より新しいフレームが来るまで待つ。
-    戻り値: (fid, frame) / タイムアウト時は (None, None)
-    """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         with lock:
             fid = latest_id
             frame = latest_frame
         if fid > prev_id and frame is not None:
-            return fid, np.copy(frame)  # 後続更新の影響を避けるため copy
-        # キューを素早く進める（grabはデコードしないので高速）
+            return fid, np.copy(frame)
         with suppress_stderr():
             cap.grab()
         time.sleep(0.005)
     return None, None
 
-def on_press():
-    """ボタン押下 -> “次に到着する新フレーム”を保存。"""
-    global _last_saved_at
+# GPIO
+btn = Button(GPIO_PIN, pull_up=True, bounce_time=0.15)
+_last_saved_at = 0.0
 
+def on_press():
+    global _last_saved_at
     now = time.monotonic()
     if now - _last_saved_at < MIN_INTERVAL:
-        # 連打過多は無視（同一フレームの連続保存を避ける）
         return
 
     with lock:
         start_id = latest_id
 
-    # 新フレームを待つ（古いコマ保存を避ける）
     new_id, frame = wait_next_frame(start_id, timeout=0.6)
     if frame is None:
-        # タイムアウトしたら現時点の最新を保存（保険）
         with lock:
             if latest_frame is None:
-                print("[WARN] まだフレームが取得できませんでした")
-                return
+                print("[WARN] まだフレームが取得できませんでした"); return
             frame = np.copy(latest_frame)
 
     ts = datetime.now().strftime("%Y%m%d-%H%M%S.%f")
-    path = SAVE_DIR / f"img_{ts}.jpg"
-    ok = cv2.imwrite(str(path), frame)
-    if ok:
-        _last_saved_at = now
-        print(f"[OK] Saved -> {path}", flush=True)
-    else:
-        print("[ERR] 画像保存に失敗しました")
+    faces = detect_faces_bgr(frame)
+    save_faces_and_upload(ts, frame, faces)
+    _last_saved_at = now
 
 btn.when_pressed = on_press
 
-print(f"Ready. GPIO{GPIO_PIN} を押すと撮影します / 保存先: {SAVE_DIR}")
+print(f"Ready. GPIO{GPIO_PIN} を押すと撮影（顔のみ {SAVE_DIR} に保存）")
 try:
-    pause()  # 無限待機
+    pause()
 except KeyboardInterrupt:
     print("\n[INFO] Ctrl+C detected. Shutting down gracefully...")
 finally:
