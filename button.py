@@ -18,8 +18,16 @@ WIDTH, HEIGHT  = 1280, 720
 FPS            = 30
 MIN_INTERVAL   = 0.35
 USE_MJPG       = True
-CAM_INDEX      = 0
+CAM_INDEX      = 1
 DEVICE_NAME    = "raspi-usbcam-01"
+
+# 顔判定のフィルタリング閾値（現場で調整しやすいよう定数化）
+MIN_FACE_AREA_RATIO = 0.01    # フレームに対する相対面積が小さすぎるものは除外
+MAX_FACE_AREA_RATIO = 0.45    # 画面を占有し過ぎる検出結果も除外
+MIN_ASPECT_RATIO    = 0.75    # 顔の横幅/縦幅の比率の下限
+MAX_ASPECT_RATIO    = 1.45    # 顔の横幅/縦幅の比率の上限
+CENTER_MARGIN_X     = 0.08    # 顔の中心が画面端に寄り過ぎていたら除外
+CENTER_MARGIN_Y     = 0.12
 
 # 近めトリミング（必要に応じて微調整）
 PAD_RATIO      = 0.18
@@ -120,6 +128,45 @@ def detect_faces_bgr(img_bgr):
     )
     return faces
 
+def filter_face_candidates(faces, img_shape):
+    H, W = img_shape[:2]
+    if H <= 0 or W <= 0 or not len(faces):
+        return [], []
+
+    filtered = []
+    skipped = []
+    frame_area = float(W * H)
+
+    for idx, (x, y, w, h) in enumerate(faces):
+        if w <= 0 or h <= 0:
+            skipped.append((idx, 'invalid_dimensions'))
+            continue
+        area_ratio = (w * h) / frame_area
+        if area_ratio < MIN_FACE_AREA_RATIO:
+            skipped.append((idx, 'too_small'))
+            continue
+        if area_ratio > MAX_FACE_AREA_RATIO:
+            skipped.append((idx, 'too_large'))
+            continue
+        aspect_ratio = w / h
+        if aspect_ratio < MIN_ASPECT_RATIO or aspect_ratio > MAX_ASPECT_RATIO:
+            skipped.append((idx, 'aspect_ratio_out_of_range'))
+            continue
+        cx_norm = (x + w / 2) / W
+        cy_norm = (y + h / 2) / H
+        if not (CENTER_MARGIN_X <= cx_norm <= 1 - CENTER_MARGIN_X):
+            skipped.append((idx, 'too_far_side'))
+            continue
+        if not (CENTER_MARGIN_Y <= cy_norm <= 1 - CENTER_MARGIN_Y):
+            skipped.append((idx, 'too_far_top_bottom'))
+            continue
+        score = area_ratio - (abs(cx_norm - 0.5) * 0.12) - (abs(cy_norm - 0.45) * 0.08)
+        filtered.append((score, idx, (x, y, w, h)))
+
+    filtered.sort(key=lambda item: item[0], reverse=True)
+    ordered = [(idx, bbox) for _, idx, bbox in filtered]
+    return ordered, skipped
+
 def expand_box(x, y, w, h, img_w, img_h,
                pad_ratio=PAD_RATIO, top_bonus=TOP_BONUS,
                make_square=MAKE_SQUARE, clamp=CLAMP_TO_IMAGE):
@@ -162,16 +209,23 @@ def save_faces_and_upload(ts_str, img_bgr, faces):
         return
 
     H, W = img_bgr.shape[:2]
+    filtered_faces, skipped = filter_face_candidates(faces, img_bgr.shape)
+    for idx, reason in skipped:
+        print(f"[DEBUG] 顔候補{idx}を除外: {reason}")
+    if not filtered_faces:
+        print("[INFO] 顔候補が条件を満たさず保存しません。")
+        return
+
     face_infos = []
     uploaded_faces = []
 
-    for i, (x, y, w, h) in enumerate(faces):
+    for save_idx, (orig_idx, (x, y, w, h)) in enumerate(filtered_faces):
         x1, y1, x2, y2 = expand_box(x, y, w, h, W, H)
         crop = img_bgr[y1:y2, x1:x2].copy()
-        face_path = SAVE_DIR / f"face_{ts_str}_{i:02d}.jpg"
+        face_path = SAVE_DIR / f"face_{ts_str}_{save_idx:02d}.jpg"
         cv2.imwrite(str(face_path), crop)
         face_infos.append({
-            "index": i,
+            "index": int(orig_idx),
             "bbox_raw": {"x": int(x), "y": int(y), "w": int(w), "h": int(h)},
             "bbox_expanded": {"x1": int(x1), "y1": int(y1), "x2": int(x2), "y2": int(y2)},
             "local_path": str(face_path),
